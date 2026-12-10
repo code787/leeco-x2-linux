@@ -1,0 +1,176 @@
+name: Build x2 kernel modules
+
+# Builds ONLY the kernel modules for the exact x2 kernel config/ref.
+# Used to obtain cfg80211 / ath10k / mac80211 .ko files for the flashed boot.img.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "msm8996-mainline/linux ref (tag/branch)"
+        required: true
+        default: "v6.19.5-msm8996"
+      config_file:
+        description: "full .config to seed with (repo path)"
+        required: true
+        default: "kernel/config-x2-msm8996-va39.aarch64"
+
+env:
+  KERNEL_REPO: https://gitlab.com/msm8996-mainline/linux.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout port repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "=== before ==="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /opt/graalvm /usr/local/.ghcup 2>/dev/null || true
+          sudo apt-get clean
+          docker image prune -af 2>/dev/null || true
+          echo "=== after ==="
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler lz4 zstd \
+            clang lld llvm make gcc-aarch64-linux-gnu
+          clang --version | head -1
+
+      - name: Clone kernel
+        env:
+          REF: ${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}
+        run: |
+          git clone --depth 1 --branch "$REF" "$KERNEL_REPO" kernel-src
+          cd kernel-src
+          echo "KERNEL_REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log --oneline -1
+
+      - name: Apply Le Max 2 patches
+        run: |
+          set -e
+          DTS=kernel-src/arch/arm64/boot/dts/qcom/msm8996-leeco-x2.dts
+          cp kernel/patches/0001-arm64-dts-qcom-add-LeEco-Le-Max-2.dts "$DTS"
+          MF=kernel-src/arch/arm64/boot/dts/qcom/Makefile
+          if ! grep -q "msm8996-leeco-x2" "$MF"; then
+            awk '
+              { print }
+              /msm8996-oneplus3\.dtb/ && !done {
+                printf "dtb-$(CONFIG_ARCH_QCOM)\t+= msm8996-leeco-x2.dtb\n"
+                done = 1
+              }
+            ' "$MF" > "$MF.new" && mv "$MF.new" "$MF"
+          fi
+
+      - name: Apply kernel fix patches
+        run: |
+          set -e
+          cd kernel-src
+          shopt -s nullglob
+          for p in ../kernel/patches/*.patch; do
+            echo "=== applying $p"
+            git apply -v "$p"
+          done
+
+      - name: Fix upstream panel driver include
+        run: |
+          sed -i 's|#include <linux/of_platform.h>|#include <linux/of_platform.h>\n#include <linux/of_device.h>|' \
+            kernel-src/drivers/gpu/drm/panel/panel-sony-synaptics-jdi.c
+
+      - name: Apply panel driver
+        run: |
+          set -e
+          cp kernel/patches/panel-sharp-leeco-x2.c \
+             kernel-src/drivers/gpu/drm/panel/panel-sharp-leeco-x2.c
+          cat kernel/patches/panel-Kconfig.fragment \
+            >> kernel-src/drivers/gpu/drm/panel/Kconfig
+          echo 'obj-$(CONFIG_DRM_PANEL_SHARP_LEECO_X2) += panel-sharp-leeco-x2.o' \
+            >> kernel-src/drivers/gpu/drm/panel/Makefile
+
+      - name: Configure
+        run: |
+          set -e
+          cd kernel-src
+          CFG="${{ github.event.inputs.config_file }}"
+          CFG="${CFG:-kernel/config-x2-msm8996-va39.aarch64}"
+          echo "config seed: $CFG"
+          cp "../$CFG" .config
+          make ARCH=arm64 LLVM=1 olddefconfig
+
+          for opt in \
+            CONFIG_ARCH_QCOM \
+            CONFIG_DRM_MSM \
+            CONFIG_SCSI_UFS_QCOM \
+            CONFIG_PHY_QCOM_QMP_UFS \
+            CONFIG_TOUCHSCREEN_ATMEL_MXT \
+            CONFIG_PINCTRL_MSM8996 \
+            CONFIG_QCOM_TSENS \
+            CONFIG_ATH10K_PCI \
+          ; do
+            scripts/config --file .config -e "${opt#CONFIG_}"
+          done
+          scripts/config --file .config \
+            -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG \
+            -e PSTORE_DEFLATE_COMPRESS -e PSTORE_DEFLATE_COMPRESS_DEFAULT
+          scripts/config --file .config \
+            -e USB -e USB_DWC3 -e USB_DWC3_DUAL_ROLE -e USB_GADGET \
+            -e USB_CONFIGFS -e USB_CONFIGFS_SERIAL -e USB_CONFIGFS_ACM \
+            -e TYPEC -e PHY_QCOM_QMP_USB -e PHY_QCOM_QUSB2
+          scripts/config --file .config \
+            -e DRM -e DRM_SIMPLEDRM -e FRAMEBUFFER_CONSOLE
+          make ARCH=arm64 LLVM=1 olddefconfig
+
+          grep -E "CONFIG_(ATH10K|ATH10K_PCI|CFG80211|MAC80211|RFKILL)=" .config || true
+
+      - name: Build modules
+        run: |
+          set -eo pipefail
+          cd kernel-src
+          set +e
+          make ARCH=arm64 LLVM=1 -j"$(nproc)" modules > ../modules-build.log 2>&1
+          rc=$?
+          set -e
+          echo "make exited with $rc"
+          if grep -nE "error:|Error [0-9]|No rule to make target" ../modules-build.log > ../errors.txt; then
+            head -40 ../errors.txt
+          else
+            tail -60 ../modules-build.log
+          fi
+          exit $rc
+
+      - name: Collect modules
+        run: |
+          set -e
+          mkdir -p out/modules
+          cd kernel-src
+          make ARCH=arm64 LLVM=1 modules_install INSTALL_MOD_PATH=../out/modules
+          cd ..
+          cp kernel-src/.config out/config-x2
+          {
+            echo "kernel_rev=$KERNEL_REV"
+            echo "kernel_ref=${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}"
+            echo "built_at=$(date -u +%FT%TZ)"
+          } > out/BUILD-INFO
+          (cd out && find modules -type f -name '*.ko' | sort | xargs sha256sum > SHA256SUMS_MODULES)
+          echo "=== modules ==="
+          find out/modules -type f -name '*.ko' | sort
+          du -sh out/modules
+          ls -lh out/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: x2-modules-${{ github.run_number }}
+          path: out/
+          retention-days: 30
