@@ -523,9 +523,13 @@
 };
 
 /*
- * Touchscreen: Atmel mXT (T100) @0x4a on BLSP2 QUP6 (gpio87/88).
- * Vendor: IRQ = GPIO125 level-low, RESET = GPIO89, AVDD = l22 (3.3V),
- * VDD_IO = l14 (1.8V).
+ * Touchscreen on BLSP2 QUP6 (gpio87/88).  The panel currently fitted on this
+ * unit is a Synaptics RMI4 controller at 0x4b (product ID "X2-03-02",
+ * F01/F12 present).  Keep the old Atmel mXT node disabled as a fallback for
+ * other panel batches, but do not let it probe when 0x4a does not ACK.
+ *
+ * Vendor pinout (shared by both touch controllers):
+ *   IRQ = GPIO125, RESET = GPIO89, AVDD/VDD = l22 (3.3V), VDD_IO/VIO = l14 (1.8V).
  */
 &blsp2_i2c6 {
 	status = "okay";
@@ -533,6 +537,7 @@
 	touchscreen@4a {
 		compatible = "atmel,maxtouch";
 		reg = <0x4a>;
+		status = "disabled";
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <125 IRQ_TYPE_LEVEL_LOW>;
@@ -540,6 +545,25 @@
 
 		vdda-supply = <&vreg_l22a_3p3>;
 		vdd-supply = <&vreg_l14a_1p8>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&touch_active>;
+		pinctrl-1 = <&touch_suspend>;
+	};
+
+	touchscreen@4b {
+		compatible = "syna,rmi4-i2c";
+		reg = <0x4b>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <125 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 89 GPIO_ACTIVE_LOW>;
+
+		vdd-supply = <&vreg_l22a_3p3>;
+		vio-supply = <&vreg_l14a_1p8>;
+
+		syna,startup-delay-ms = <100>;
+		syna,reset-delay-ms = <100>;
 
 		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&touch_active>;
