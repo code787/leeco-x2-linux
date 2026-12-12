@@ -111,11 +111,22 @@ jobs:
         # Anything dropped into kernel/patches/*.patch is applied to the
         # kernel tree before the build. Used for surgery the DTS cannot do,
         # e.g. tracing arm-smmu's reset sequence on msm8996.
+        #
+        # 0004-msm-dual-display.patch adds a 6x delayed-work retry that always
+        # fails (-11) on production images and flashes the panel at boot. The
+        # full 1440x2560 output comes from 0005-mdp5-dual-intf.patch; 0004 is
+        # not needed. Skip it here to match scripts/local-build.sh default.
+        env:
+          SKIP_PATCHES: "0004-msm-dual-display.patch"
         run: |
           set -e
           cd kernel-src
           shopt -s nullglob
           for p in ../kernel/patches/*.patch; do
+            base=$(basename "$p")
+            case " $SKIP_PATCHES " in
+              *" $base "*) echo "== skip $base"; continue ;;
+            esac
             echo "=== applying $p"
             git apply -v "$p"
           done
@@ -254,17 +265,28 @@ jobs:
           dtc -I dtb -O dts out/msm8996-leeco-x2.dtb 2>/dev/null \
             | grep -E "qcom,(msm-id|board-id)" | head -4
 
+          # Install + package loadable modules when requested. This is needed
+          # for the qcom_q6v5_* (ADSP) modules that live under =m: without this,
+          # only the WiFi modules ever reach the device's /lib/modules.
+          if [ "${{ github.event.inputs.build_modules }}" != "false" ]; then
+            rm -rf modules-root
+            make -C kernel-src ARCH=arm64 LLVM=1 \
+              INSTALL_MOD_PATH="$(pwd)/modules-root" modules_install >/dev/null 2>&1
+            # strip to keep the artifact small, keep depmod-generated files
+            find modules-root/lib/modules -name '*.ko' \
+              -exec aarch64-linux-gnu-strip --strip-debug {} + 2>/dev/null || true
+            tar -C modules-root -cJf out/modules.tar.xz lib/modules
+            echo "=== q6v5 / adsp modules packaged ==="
+            find modules-root/lib/modules -type f \( -name '*q6v5*' -o -name '*sysmon*' \) | head
+          fi
+
           {
             echo "kernel_rev=$KERNEL_REV"
             echo "kernel_ref=${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}"
             echo "built_at=$(date -u +%FT%TZ)"
           } > out/BUILD-INFO
 
-          (cd out && if [ -f Image.gz ]; then
-              sha256sum Image.gz msm8996-leeco-x2.dtb > SHA256SUMS
-            else
-              sha256sum msm8996-leeco-x2.dtb > SHA256SUMS
-            fi)
+          (cd out && sha256sum * > SHA256SUMS)
           ls -lh out/
 
       - name: Upload artifacts
